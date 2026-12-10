@@ -1,0 +1,124 @@
+# Fork-only: keep Master in sync with SideloadLabs and rebuild IPA when it moves.
+# Requires repo secret SPOTIFY_IPA_URL = direct URL to decrypted Spotify IPA (9.2.0/9.2.2 preferred).
+name: Sync upstream and build IPA
+
+on:
+  schedule:
+    # Daily 06:00 UTC
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: "Build even if upstream SHA unchanged"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+
+concurrency:
+  group: sync-upstream-and-build
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.decide.outputs.should_build }}
+      upstream_sha: ${{ steps.decide.outputs.upstream_sha }}
+      head_sha: ${{ steps.decide.outputs.head_sha }}
+    steps:
+      - name: Checkout fork default branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Merge upstream Master (keep fork-only files)
+        id: decide
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_BUILD: ${{ github.event.inputs.force_build || 'true' }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          DEFAULT_BRANCH="${GITHUB_REF_NAME}"
+          git remote add upstream https://github.com/SideloadLabs/EeveeSpotifyReincarnated.git 2>/dev/null || git remote set-url upstream https://github.com/SideloadLabs/EeveeSpotifyReincarnated.git
+          git fetch upstream Master
+
+          BEFORE="$(git rev-parse HEAD)"
+          UPSTREAM="$(git rev-parse upstream/Master)"
+          echo "before=${BEFORE}"
+          echo "upstream=${UPSTREAM}"
+
+          CHANGED=false
+          if [ "${BEFORE}" != "${UPSTREAM}" ]; then
+            # Merge so fork-only workflow files are preserved
+            if git merge-base --is-ancestor HEAD upstream/Master; then
+              git merge --ff-only upstream/Master
+            else
+              git merge --no-edit upstream/Master || {
+                echo "Merge conflict with upstream. Resolve manually on the fork."
+                exit 1
+              }
+            fi
+            AFTER="$(git rev-parse HEAD)"
+            if [ "${BEFORE}" != "${AFTER}" ]; then
+              git push origin "HEAD:${DEFAULT_BRANCH}"
+              CHANGED=true
+            fi
+          fi
+
+          AFTER="$(git rev-parse HEAD)"
+          SHOULD=false
+          if [ "${CHANGED}" = "true" ]; then
+            SHOULD=true
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${FORCE_BUILD}" = "true" ]; then
+            SHOULD=true
+          fi
+
+          {
+            echo "should_build=${SHOULD}"
+            echo "upstream_sha=${UPSTREAM}"
+            echo "head_sha=${AFTER}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "should_build=${SHOULD} changed=${CHANGED}"
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require SPOTIFY_IPA_URL secret
+        env:
+          SPOTIFY_IPA_URL: ${{ secrets.SPOTIFY_IPA_URL }}
+        run: |
+          if [ -z "${SPOTIFY_IPA_URL}" ]; then
+            echo "::error::Secret SPOTIFY_IPA_URL is empty. Set a direct download URL for a decrypted Spotify IPA (9.2.0 or 9.2.2)."
+            exit 1
+          fi
+          echo "SPOTIFY_IPA_URL secret is set (value hidden)."
+
+      - name: Dispatch buildpatched with IPA URL
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SPOTIFY_IPA_URL: ${{ secrets.SPOTIFY_IPA_URL }}
+          REF: ${{ needs.sync.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          # buildpatched.yml is workflow_dispatch-only; trigger it on the synced SHA
+          gh workflow run buildpatched.yml \
+            --repo "${GITHUB_REPOSITORY}" \
+            --ref "${GITHUB_REF_NAME}" \
+            -f branch=Master \
+            -f ipa_url="${SPOTIFY_IPA_URL}" \
+            -f upload_method=artifacts
+          echo "Dispatched buildpatched.yml (upload_method=artifacts)."
